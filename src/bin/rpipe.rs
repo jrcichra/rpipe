@@ -133,10 +133,10 @@ async fn main() -> Result<(), anyhow::Error> {
         loop {
             info!("uploading chunk of length: {}...", bytes_read);
             // clone the buffer because body() moves the data
-            let buf = buf.clone();
+            let body = buf.clone();
             let response_result = client
                 .post(&upload_url)
-                .body(buf)
+                .body(body)
                 .header(EXPECTED_SIZE_HEADER, bytes_read)
                 .header(EXPECTED_POSITION_HEADER, position)
                 .header(JOB_ID_HEADER, &job_id)
