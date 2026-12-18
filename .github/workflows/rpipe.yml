@@ -69,17 +69,20 @@ jobs:
       - name: Test
         run: cargo test
       - name: Build for aarch64
-        uses: houseabsolute/actions-rust-cross@v0
+        uses: houseabsolute/actions-rust-cross@v1
         with:
           command: build
           target: aarch64-unknown-linux-musl
           args: --release
+          # the explicit rust-cache step above already covers the whole job
+          use-rust-cache: false
       - name: Build for x86_64
-        uses: houseabsolute/actions-rust-cross@v0
+        uses: houseabsolute/actions-rust-cross@v1
         with:
           command: build
           target: x86_64-unknown-linux-musl
           args: --release
+          use-rust-cache: false
       # The Dockerfile only COPYs prebuilt static binaries, so PRs don't need
       # an image build; main and tags do.
       - name: Build and push image
