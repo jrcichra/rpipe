@@ -20,6 +20,13 @@ When the network connection is broken, the client retries sending the chunk unti
 
 The goal is to have a resilient, flexible, never give up tool that wouldn't care if your client went missing for a week (assuming both systems didn't reboot).
 
+If the client process itself dies, the job keeps waiting on the server. The client logs its job id — re-run with `--resume <job-id>` and it fast-forwards stdin to wherever the server got to:
+
+```bash
+cat data | rpipe --url https://rpipe.jrcichra.dev --command 'cat >> data' \
+  --resume 0b4e3b8c-1234-4a5b-8c9d-0e1f2a3b4c5d
+```
+
 ### Getting started
 
 `cargo build --release` will provide a copy of `rpipe` and `rpiped` for your system.

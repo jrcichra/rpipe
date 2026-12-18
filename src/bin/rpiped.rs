@@ -1,7 +1,7 @@
 use anyhow::{anyhow, Context};
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{DefaultBodyLimit, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::post,
@@ -9,14 +9,17 @@ use axum::{
 };
 use clap::Parser;
 use log::info;
-use rpipe::consts::{EXPECTED_POSITION_HEADER, EXPECTED_SIZE_HEADER, JOB_ID_HEADER};
-use std::{collections::HashMap, io::Write, sync::RwLock};
-use std::{
-    io::BufWriter,
-    process::{Command, Stdio},
+use rpipe::consts::{
+    EXPECTED_POSITION_HEADER, EXPECTED_SIZE_HEADER, JOB_ID_HEADER, MAX_CHUNK_SIZE,
 };
-use std::{process::Child, sync::Arc};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
+use tokio::process::{Child, Command};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 struct Job {
@@ -29,13 +32,31 @@ struct Server {
     jobs: HashMap<String, Job>,
 }
 
-// Make our own error that wraps `anyhow::Error`.
 struct ServerError {
     error: anyhow::Error,
     details: Option<HashMap<String, String>>,
+    status: u16,
 }
 
-// Tell axum how to convert `AppError` into a response.
+impl ServerError {
+    fn not_found(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            details: None,
+            status: StatusCode::NOT_FOUND.as_u16(),
+        }
+    }
+
+    // The job's command is no longer running. Retrying can never succeed.
+    fn gone(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            details: None,
+            status: StatusCode::GONE.as_u16(),
+        }
+    }
+}
+
 impl IntoResponse for ServerError {
     fn into_response(self) -> Response {
         // add details if there are any
@@ -45,17 +66,15 @@ impl IntoResponse for ServerError {
         }
         json_data.insert("error".to_string(), self.error.to_string());
 
-        // Make a response but then just extract the body so we can wrap what we want around it
-        // TODO: make this less of a hack
         let response = Json(json_data).into_response();
         Response::builder()
-            .status(StatusCode::INTERNAL_SERVER_ERROR.as_u16())
+            .status(self.status)
             .body(response.into_body())
             .unwrap()
     }
 }
 // This enables using `?` on functions that return `Result<_, anyhow::Error>` to turn them into
-// `Result<_, AppError>`. That way you don't need to do that manually.
+// `Result<_, ServerError>`. That way you don't need to do that manually.
 impl<E> From<E> for ServerError
 where
     E: Into<anyhow::Error>,
@@ -63,7 +82,8 @@ where
     fn from(err: E) -> Self {
         Self {
             error: err.into(),
-            details: None, // no details on a plain anyhow
+            details: None,
+            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
         }
     }
 }
@@ -87,6 +107,9 @@ async fn main() {
         .route("/create", post(create))
         .route("/upload", post(upload))
         .route("/done", post(done))
+        // Chunks can be larger than axum's default 2MB body limit. The client
+        // enforces the same ceiling, so anything past this is a bug.
+        .layer(DefaultBodyLimit::max(MAX_CHUNK_SIZE))
         .with_state(Arc::clone(&server));
 
     let bind = format!("0.0.0.0:{}", args.port);
@@ -112,7 +135,7 @@ async fn create(State(state): State<SharedServer>, command: String) -> Result<St
     let job = Job { child, position: 0 };
 
     // add the job to our state
-    state.write().unwrap().jobs.insert(job_id.clone(), job);
+    state.write().await.jobs.insert(job_id.clone(), job);
 
     // return the job id
     info!("created job id {} with command {}", job_id, command);
@@ -154,74 +177,99 @@ async fn upload(
                 expected_size,
                 received_size
             ),
+            status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
         });
     }
 
-    // find the job from this job_id and get a reference to stdin
-    let mut locks = state.write().unwrap();
-    let job = locks
-        .jobs
-        .get_mut(job_id)
-        .context("could not find job id in memory")?;
+    let mut locks = state.write().await;
 
-    // make sure the position matches what we want
-    let our_expected_position = job.position + expected_size;
-    if client_expected_position != our_expected_position {
-        let mut details = HashMap::new();
-        details.insert("expected".to_string(), our_expected_position.to_string());
-        details.insert("received".to_string(), client_expected_position.to_string());
-        return Err(ServerError {
-            details: Some(details),
-            error: anyhow!(
-                "unexpected position. expected {}, received {}",
-                our_expected_position,
-                client_expected_position
-            ),
-        });
+    let our_expected_position;
+    let write_result = {
+        let Some(job) = locks.jobs.get_mut(job_id) else {
+            return Err(ServerError::not_found(anyhow!(
+                "could not find job id in memory"
+            )));
+        };
+
+        // make sure the position matches what we want
+        our_expected_position = job.position + expected_size;
+        if client_expected_position != our_expected_position {
+            let mut details = HashMap::new();
+            details.insert("expected".to_string(), our_expected_position.to_string());
+            details.insert("received".to_string(), client_expected_position.to_string());
+            return Err(ServerError {
+                details: Some(details),
+                error: anyhow!(
+                    "unexpected position. expected {}, received {}",
+                    our_expected_position,
+                    client_expected_position
+                ),
+                status: StatusCode::INTERNAL_SERVER_ERROR.as_u16(),
+            });
+        }
+
+        // send the bytes into the process
+        job.child
+            .stdin
+            .as_mut()
+            .context("could not get stdin for job")?
+            .write_all(&bytes)
+            .await
+    };
+
+    match write_result {
+        Ok(()) => {
+            // update the job with the new position
+            locks
+                .jobs
+                .get_mut(job_id)
+                .context("job vanished during write")?
+                .position = our_expected_position;
+
+            // return the job id
+            info!("successfully processed chunk for job id {}", job_id);
+            Ok("ok".to_string())
+        }
+        Err(e) => {
+            // The command is no longer reading (it exited or its pipe broke).
+            // Drop the job so we don't leak the process, and tell the client
+            // not to retry.
+            locks.jobs.remove(job_id);
+            Err(ServerError::gone(anyhow!(
+                "job's command is no longer running: {}",
+                e
+            )))
+        }
     }
-
-    let stdin = job
-        .child
-        .stdin
-        .as_mut()
-        .context("could not get stdin for job")?;
-
-    // send the bytes into the process
-
-    let mut writer = BufWriter::new(stdin);
-    writer.write_all(&bytes)?;
-    writer.flush()?;
-
-    // update the job with the new position
-    job.position = our_expected_position;
-
-    // return the job id
-    info!("successfully processed chunk for job id {}", job_id);
-    Ok("ok".to_string())
 }
 
 async fn done(
     State(state): State<SharedServer>,
     headers: HeaderMap,
-) -> Result<String, ServerError> {
+) -> Result<Json<Value>, ServerError> {
     // get the job based on the job id header
     let job_id = headers
         .get(JOB_ID_HEADER)
         .context("could not find job id header")?
         .to_str()?;
 
-    // find the job from this job_id and remove it
-    let mut locks = state.write().unwrap();
-    let mut job = locks
-        .jobs
-        .remove(job_id)
-        .context("could not find job id in memory")?;
+    // find the job from this job_id and remove it. The lock is released before
+    // waiting: a slow command must not block the other jobs.
+    let mut job = {
+        let mut locks = state.write().await;
+        let Some(job) = locks.jobs.remove(job_id) else {
+            return Err(ServerError::not_found(anyhow!(
+                "could not find job id in memory"
+            )));
+        };
+        job
+    };
 
     let stdin = job.child.stdin.take().context("could not take stdin")?;
     drop(stdin); // close stdin
 
     // wait for the job to end
-    let status = job.child.wait().context("could not wait on child")?;
+    let status = job.child.wait().await.context("could not wait on child")?;
     info!("successfully completed job id {}", job_id);
-    Ok(format!("{}", status))
+    Ok(Json(json!({ "exit_code": status.code() })))
 }
