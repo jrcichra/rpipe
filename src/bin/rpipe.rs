@@ -1,17 +1,17 @@
 use anyhow::{anyhow, Context};
 use clap::Parser;
-use log::info;
+use log::{info, warn};
 use reqwest::{
     header::{HeaderMap, HeaderName, HeaderValue},
     StatusCode,
 };
-use rpipe::consts::{EXPECTED_POSITION_HEADER, EXPECTED_SIZE_HEADER, JOB_ID_HEADER};
-use serde_json::{json, Value};
-use std::{
-    io::{BufReader, Read},
-    thread,
-    time::Duration,
+use rpipe::consts::{
+    EXPECTED_POSITION_HEADER, EXPECTED_SIZE_HEADER, JOB_ID_HEADER, MAX_CHUNK_SIZE,
 };
+use rpipe::{recovery_for_mismatch, Recovery};
+use serde_json::{json, Value};
+use std::io::{BufReader, Read};
+use std::time::Duration;
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -36,6 +36,15 @@ struct Args {
 async fn main() -> Result<(), anyhow::Error> {
     simple_logger::init_with_level(log::Level::Info)?;
     let args = Args::parse();
+
+    if args.chunk_size == 0 || args.chunk_size > MAX_CHUNK_SIZE {
+        return Err(anyhow!(
+            "chunk size must be between 1 and {} bytes (the server rejects larger bodies), got {}",
+            MAX_CHUNK_SIZE,
+            args.chunk_size
+        ));
+    }
+
     let create_url = format!("{}/create", args.url);
     let upload_url = format!("{}/upload", args.url);
     let done_url = format!("{}/done", args.url);
@@ -67,14 +76,14 @@ async fn main() -> Result<(), anyhow::Error> {
         .build()?;
 
     let mut job_id = args.resume;
-    if job_id == "" {
+    if job_id.is_empty() {
         // create a new job with a command
         let resp = client.post(&create_url).body(args.command).send().await?;
 
         // make sure the request was successful
         if resp.status() != StatusCode::OK {
             return Err(anyhow!(
-                "bad return code when making size. expected 200 OK, got {}. body:  {}",
+                "bad return code when creating job. expected 200 OK, got {}. body: {}",
                 resp.status(),
                 resp.text().await?
             ));
@@ -82,9 +91,12 @@ async fn main() -> Result<(), anyhow::Error> {
 
         // the text of the response is the job id
         job_id = resp.text().await?;
-        if job_id.len() <= 0 {
-            return Err(anyhow!("bad job id when creating",));
+        if job_id.is_empty() {
+            return Err(anyhow!("bad job id when creating"));
         }
+        info!("job id: {} (save it to --resume if this dies)", job_id);
+    } else {
+        info!("resuming job {}", job_id);
     }
 
     let mut reader = BufReader::new(stdin);
@@ -103,22 +115,18 @@ async fn main() -> Result<(), anyhow::Error> {
             }
         }
 
-        // keeping track of how many bytes we've read
-        position += bytes_read;
-
         if bytes_read <= 0 {
             info!("complete");
             break;
         }
-        // Since we didn't use up the full buffer
-        // we need to shorten buffer to just the size of
-        // the data.
-        // There's probably a better way of utilizing read
-        // where this step wouldn't be necessary.
+
+        // keeping track of how many bytes we've read
+        position += bytes_read;
+
+        // Since we didn't use up the full buffer we need to shorten it
+        // to just the data.
         if bytes_read < args.chunk_size {
-            let mut b = Vec::with_capacity(bytes_read);
-            b.extend(&buf[0..bytes_read]);
-            buf = b;
+            buf.truncate(bytes_read);
         }
 
         // loop for every time a chunk errors out
@@ -139,15 +147,24 @@ async fn main() -> Result<(), anyhow::Error> {
                 Ok(data) => data,
                 Err(e) => {
                     info!("uploaded chunk errored: {:?}", e);
-                    thread::sleep(Duration::from_millis(args.backoff));
+                    tokio::time::sleep(Duration::from_millis(args.backoff)).await;
                     continue;
                 }
             };
 
+            // Permanent failures: retrying this chunk can never succeed.
+            if resp.status() == StatusCode::NOT_FOUND || resp.status() == StatusCode::GONE {
+                return Err(anyhow!(
+                    "server rejected the job ({}). The job is gone, likely because the server restarted. body: {}",
+                    resp.status(),
+                    resp.text().await?
+                ));
+            }
+
             // make sure the request was successful
             if resp.status() != StatusCode::OK {
                 let status = resp.status();
-                let json = match resp.json::<serde_json::Value>().await {
+                let json = match resp.json::<Value>().await {
                     Ok(b) => b,
                     Err(e) => json!({"error":format!("could not get text from body: {e}")}),
                 };
@@ -156,35 +173,50 @@ async fn main() -> Result<(), anyhow::Error> {
                     status, json,
                 );
 
-                // check for an edge case where the server actually got our last request and we need to skip ahead a chunk.
-                // use a function to make use of ? for syntax
-                fn check_for_skip(json: Value, chunk_size: usize) -> Result<bool, anyhow::Error> {
-                    let expected = json
-                        .get("expected".to_string())
-                        .context("could not find expected")?
-                        .as_str()
-                        .context("expected was not a string")?
-                        .parse::<usize>()?;
-                    let received = json
-                        .get("received".to_string())
-                        .context("could not find received")?
-                        .as_str()
-                        .context("received was not a string")?
-                        .parse::<usize>()?;
-                    if expected - chunk_size == received {
-                        return Ok(true);
-                    }
-                    Ok(false)
-                }
-
-                if let Ok(skip) = check_for_skip(json, args.chunk_size) {
-                    if skip {
-                        info!("server is already a chunk ahead, skipping chunk");
+                // The server reports its position in the error. Decide how to
+                // catch up: skip a chunk we already sent, or fast-forward when
+                // resuming a job the server is ahead of.
+                match recovery_for_mismatch(&json, bytes_read, position) {
+                    Some(Recovery::SkipChunk) => {
+                        info!("server already has this chunk, skipping");
                         break;
                     }
+                    Some(Recovery::Resume {
+                        overlap,
+                        from_stdin,
+                    }) => {
+                        if from_stdin > 0 {
+                            // The server's position is past our buffer: drop the
+                            // buffer and fast-forward stdin to the server.
+                            info!("resuming: skipping {} bytes of stdin", from_stdin);
+                            let mut remaining = from_stdin;
+                            while remaining > 0 {
+                                let mut scratch = vec![0; remaining.min(1024 * 1024)];
+                                let n = reader.read(&mut scratch)?;
+                                if n == 0 {
+                                    return Err(anyhow!(
+                                        "stdin ended before reaching the server's position; cannot resume this input"
+                                    ));
+                                }
+                                remaining -= n;
+                            }
+                            position += from_stdin;
+                            break;
+                        }
+                        // The server is inside our buffer: send only the tail
+                        // it does not have yet.
+                        info!("resuming: sending the last {} bytes of the buffer", overlap);
+                        let start = bytes_read - overlap;
+                        buf = buf[start..].to_vec();
+                        bytes_read = overlap;
+                        continue;
+                    }
+                    None => {
+                        warn!("could not recover from this error, retrying");
+                    }
                 }
 
-                thread::sleep(Duration::from_millis(args.backoff));
+                tokio::time::sleep(Duration::from_millis(args.backoff)).await;
                 continue;
             }
 
@@ -203,11 +235,19 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // make sure the request was successful
     if resp.status() != StatusCode::OK {
-        info!(
+        return Err(anyhow!(
             "bad return code when completing job. expected 200 OK, got {} body: {}",
             resp.status(),
             resp.text().await?
-        );
+        ));
+    }
+
+    // the remote command's exit code decides whether the pipe succeeded
+    let body: Value = resp.json().await?;
+    match body.get("exit_code").and_then(Value::as_i64) {
+        Some(0) => info!("remote command exited cleanly"),
+        Some(code) => return Err(anyhow!("remote command exited with code {}", code)),
+        None => return Err(anyhow!("remote command was killed by a signal")),
     }
 
     // all done
